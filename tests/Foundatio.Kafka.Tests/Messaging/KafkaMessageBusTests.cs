@@ -1,7 +1,11 @@
 using System;
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Confluent.Kafka;
+using Confluent.Kafka.Admin;
 using Foundatio.AsyncEx;
 using Foundatio.Messaging;
 using Foundatio.Tests.Extensions;
@@ -216,60 +220,73 @@ public class KafkaMessageBusTests : KafkaMessageBusTestBase
     [Fact]
     public async Task CanPersistAndNotLoseMessages()
     {
-        var messageBus1 = GetMessageBus();
-        if (messageBus1 is null)
-            return;
+        using var messageBus1 = GetMessageBus();
+        Assert.NotNull(messageBus1);
+        using var admin = new AdminClientBuilder(new AdminClientConfig { BootstrapServers = "127.0.0.1:9092" }).Build();
 
-        var countdownEvent = new AsyncCountdownEvent(1);
-        var cts = new CancellationTokenSource();
+        using var firstSubscription = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        var firstMessage = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         await messageBus1.SubscribeAsync<SimpleMessageA>(msg =>
         {
-            _logger.LogInformation("[Subscriber1] Got message: {Message}", msg.Data);
-            countdownEvent.Signal();
-        }, cts.Token);
+            firstMessage.TrySetResult(msg.Data);
+        }, firstSubscription.Token);
 
         await messageBus1.PublishAsync(new SimpleMessageA { Data = "Audit message 1" }, cancellationToken: TestCancellationToken);
-        await countdownEvent.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal(0, countdownEvent.CurrentCount);
-        await cts.CancelAsync();
+        Assert.Equal("Audit message 1", await firstMessage.Task.WaitAsync(TimeSpan.FromSeconds(5), TestCancellationToken));
+        await firstSubscription.CancelAsync();
 
         await messageBus1.PublishAsync(new SimpleMessageA { Data = "Audit message 2" }, cancellationToken: TestCancellationToken);
+        await WaitForEmptyConsumerGroupAsync();
 
-        cts = new CancellationTokenSource();
-        countdownEvent.AddCount(1);
+        using var secondSubscription = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        var secondMessage = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         await messageBus1.SubscribeAsync<SimpleMessageA>(msg =>
         {
-            _logger.LogInformation("[Subscriber2] Got message: {Message}", msg.Data);
-            countdownEvent.Signal();
-        }, cts.Token);
-        await countdownEvent.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal(0, countdownEvent.CurrentCount);
-        await cts.CancelAsync();
+            secondMessage.TrySetResult(msg.Data);
+        }, secondSubscription.Token);
+        Assert.Equal("Audit message 2", await secondMessage.Task.WaitAsync(TimeSpan.FromSeconds(5), TestCancellationToken));
+        await secondSubscription.CancelAsync();
 
         await messageBus1.PublishAsync(new SimpleMessageA { Data = "Audit offline message 1" }, cancellationToken: TestCancellationToken);
         await messageBus1.PublishAsync(new SimpleMessageA { Data = "Audit offline message 2" }, cancellationToken: TestCancellationToken);
         await messageBus1.PublishAsync(new SimpleMessageA { Data = "Audit offline message 3" }, cancellationToken: TestCancellationToken);
+        await WaitForEmptyConsumerGroupAsync();
 
         messageBus1.Dispose();
 
         using var messageBus2 = GetMessageBus();
         Assert.NotNull(messageBus2);
 
-        cts = new CancellationTokenSource();
-        countdownEvent.AddCount(4);
+        using var thirdSubscription = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        var received = new ConcurrentQueue<string?>();
+        var countdownEvent = new AsyncCountdownEvent(4);
         await messageBus2.SubscribeAsync<SimpleMessageA>(msg =>
         {
-            _logger.LogInformation("[Subscriber3] Got message: {Message}", msg.Data);
+            received.Enqueue(msg.Data);
             countdownEvent.Signal();
-        }, cts.Token);
+        }, thirdSubscription.Token);
         await messageBus2.PublishAsync(new SimpleMessageA { Data = "Another audit message 4" }, cancellationToken: TestCancellationToken);
         await countdownEvent.WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.Equal(0, countdownEvent.CurrentCount);
-
-        // Cleanup
-        cts.Dispose();
+        Assert.Equal(new[] { "Audit offline message 1", "Audit offline message 2", "Audit offline message 3", "Another audit message 4" }, received.ToArray());
 
         await CleanupMessageBusAsync(messageBus2);
+
+        async Task WaitForEmptyConsumerGroupAsync()
+        {
+            var timeout = Stopwatch.StartNew();
+            ConsumerGroupState state;
+            do
+            {
+                var result = await admin.DescribeConsumerGroupsAsync([GroupId], new DescribeConsumerGroupsOptions { RequestTimeout = TimeSpan.FromSeconds(2) }).WaitAsync(TestCancellationToken);
+                state = Assert.Single(result.ConsumerGroupDescriptions).State;
+                if (state == ConsumerGroupState.Empty)
+                    return;
+
+                await Task.Delay(50, TestCancellationToken);
+            } while (timeout.Elapsed < TimeSpan.FromSeconds(5));
+
+            Assert.Equal(ConsumerGroupState.Empty, state);
+        }
     }
 
     [Fact]
