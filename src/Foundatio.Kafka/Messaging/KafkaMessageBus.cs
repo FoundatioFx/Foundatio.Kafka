@@ -25,6 +25,8 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
     private readonly IProducer<string, byte[]> _producer;
     private readonly AsyncLock _lock = new();
     private readonly AsyncManualResetEvent _consumerReady = new();
+    private readonly AsyncAutoResetEvent _subscriptionRequested = new();
+    private int _pendingSubscriptions;
     private volatile bool _topicCreated;
 
     public KafkaMessageBus(KafkaMessageBusOptions options) : base(options)
@@ -95,12 +97,6 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
 
     private async Task OnMessageAsync(IConsumer<string, byte[]> consumer, ConsumeResult<string, byte[]> consumeResult)
     {
-        // No subscribers registered — skip processing but do NOT commit the offset.
-        // Kafka retains uncommitted messages so they are redelivered once a subscriber
-        // reconnects, which is the expected persistence-guarantee behavior.
-        if (_subscribers.IsEmpty)
-            return;
-
         using var _ = _logger.BeginScope(s => s
             .Property("TopicPartitionOffset", consumeResult.TopicPartitionOffset)
             .Property("GroupId", _consumerConfig.GroupId));
@@ -189,9 +185,18 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
         _logger.LogTrace("EnsureTopicSubscriptionAsync Topic={Topic}", _options.Topic);
 
         await EnsureTopicCreatedAsync().AnyContext();
-        EnsureListening();
-        // Base class passes DisposedCancellationToken (not caller's token) per SubscribeAsync design
-        await _consumerReady.WaitAsync(cancellationToken).AnyContext();
+        Interlocked.Increment(ref _pendingSubscriptions);
+        try
+        {
+            _subscriptionRequested.Set();
+            EnsureListening();
+            // Base class passes DisposedCancellationToken (not caller's token) per SubscribeAsync design
+            await _consumerReady.WaitAsync(cancellationToken).AnyContext();
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _pendingSubscriptions);
+        }
     }
 
     protected virtual IMessage ConvertToMessage(string messageType, Message<string, byte[]> message)
@@ -243,6 +248,9 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
             {
                 while (!DisposedCancellationToken.IsCancellationRequested)
                 {
+                    while (_subscribers.IsEmpty && Volatile.Read(ref _pendingSubscriptions) == 0)
+                        await _subscriptionRequested.WaitAsync(DisposedCancellationToken).AnyContext();
+
                     using var consumer = new ConsumerBuilder<string, byte[]>(_consumerConfig)
                         .SetLogHandler(LogHandler)
                         .SetStatisticsHandler(LogStatisticsHandler)
@@ -266,6 +274,14 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
                             {
                                 _logger.LogTrace("Reached end of partition: {TopicPartitionOffset}", consumeResult.TopicPartitionOffset);
                                 continue;
+                            }
+
+                            if (_subscribers.IsEmpty)
+                            {
+                                // Consume advances the local position even without committing. Leave the group so the next subscription reads the uncommitted record.
+                                _logger.LogDebug("No subscribers for {Topic} GroupId={GroupId}, leaving the consumer group until the next subscription", _options.Topic, _consumerConfig.GroupId);
+                                _consumerReady.Reset();
+                                break;
                             }
 
                             await OnMessageAsync(consumer, consumeResult).AnyContext();
@@ -308,6 +324,8 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
                         {
                             _logger.LogTrace(ex, "Error cleaning up consumer for {Topic} GroupId={GroupId}: {Message}", _options.Topic, _consumerConfig.GroupId, ex.Message);
                         }
+
+                        _consumerReady.Reset();
                     }
                 }
             }, DisposedCancellationToken);
