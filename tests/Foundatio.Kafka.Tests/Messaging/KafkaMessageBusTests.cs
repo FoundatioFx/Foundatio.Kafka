@@ -236,7 +236,7 @@ public class KafkaMessageBusTests : KafkaMessageBusTestBase
         await firstSubscription.CancelAsync();
 
         await messageBus1.PublishAsync(new SimpleMessageA { Data = "Audit message 2" }, cancellationToken: TestCancellationToken);
-        await WaitForEmptyConsumerGroupAsync();
+        await WaitForEmptyConsumerGroupAsync(admin);
 
         using var secondSubscription = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
         var secondMessage = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -250,7 +250,7 @@ public class KafkaMessageBusTests : KafkaMessageBusTestBase
         await messageBus1.PublishAsync(new SimpleMessageA { Data = "Audit offline message 1" }, cancellationToken: TestCancellationToken);
         await messageBus1.PublishAsync(new SimpleMessageA { Data = "Audit offline message 2" }, cancellationToken: TestCancellationToken);
         await messageBus1.PublishAsync(new SimpleMessageA { Data = "Audit offline message 3" }, cancellationToken: TestCancellationToken);
-        await WaitForEmptyConsumerGroupAsync();
+        await WaitForEmptyConsumerGroupAsync(admin);
 
         messageBus1.Dispose();
 
@@ -270,23 +270,76 @@ public class KafkaMessageBusTests : KafkaMessageBusTestBase
         Assert.Equal(new[] { "Audit offline message 1", "Audit offline message 2", "Audit offline message 3", "Another audit message 4" }, received.ToArray());
 
         await CleanupMessageBusAsync(messageBus2);
+    }
 
-        async Task WaitForEmptyConsumerGroupAsync()
+    [Fact]
+    public async Task SubscribeAsync_WithSecondSubscriberDuringResume_LeavesGroupOncePerIdlePeriodAsync()
+    {
+        Log.SetLogLevel<KafkaMessageBus>(LogLevel.Debug);
+        using var messageBus = GetMessageBus();
+        Assert.NotNull(messageBus);
+        using var admin = new AdminClientBuilder(new AdminClientConfig { BootstrapServers = "127.0.0.1:9092" }).Build();
+
+        using var firstSubscription = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        var firstMessage = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await messageBus.SubscribeAsync<SimpleMessageA>(msg =>
         {
-            var timeout = Stopwatch.StartNew();
-            ConsumerGroupState state;
-            do
-            {
-                var result = await admin.DescribeConsumerGroupsAsync([GroupId], new DescribeConsumerGroupsOptions { RequestTimeout = TimeSpan.FromSeconds(2) }).WaitAsync(TestCancellationToken);
-                state = Assert.Single(result.ConsumerGroupDescriptions).State;
-                if (state == ConsumerGroupState.Empty)
-                    return;
+            firstMessage.TrySetResult(msg.Data);
+        }, firstSubscription.Token);
 
-                await Task.Delay(50, TestCancellationToken);
-            } while (timeout.Elapsed < TimeSpan.FromSeconds(5));
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "Audit message 1" }, cancellationToken: TestCancellationToken);
+        Assert.Equal("Audit message 1", await firstMessage.Task.WaitAsync(TimeSpan.FromSeconds(5), TestCancellationToken));
+        await firstSubscription.CancelAsync();
 
-            Assert.Equal(ConsumerGroupState.Empty, state);
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "Audit message 2" }, cancellationToken: TestCancellationToken);
+        await WaitForEmptyConsumerGroupAsync(admin);
+
+        using var resumedSubscriptions = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        var received = new ConcurrentQueue<string?>();
+        var countdownEvent = new AsyncCountdownEvent(2);
+        var resumingSubscriber = messageBus.SubscribeAsync<SimpleMessageA>(msg =>
+        {
+            received.Enqueue(msg.Data);
+            countdownEvent.Signal();
+        }, resumedSubscriptions.Token);
+        Assert.False(resumingSubscriber.IsCompleted);
+        await messageBus.SubscribeAsync<SimpleMessageA>(msg =>
+        {
+            received.Enqueue(msg.Data);
+            countdownEvent.Signal();
+        }, resumedSubscriptions.Token);
+        await resumingSubscriber;
+        await countdownEvent.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(new[] { "Audit message 2", "Audit message 2" }, received.ToArray());
+        await resumedSubscriptions.CancelAsync();
+
+        await messageBus.PublishAsync(new SimpleMessageA { Data = "Audit message 3" }, cancellationToken: TestCancellationToken);
+        await WaitForEmptyConsumerGroupAsync(admin);
+
+        for (int poll = 0; poll < 20; poll++)
+        {
+            await Task.Delay(50, TestCancellationToken);
+            Assert.Equal(ConsumerGroupState.Empty, await GetConsumerGroupStateAsync(admin));
         }
+
+        Assert.Equal(2, Log.LogEntries.Count(e => e.Message.Contains("leaving the consumer group")));
+
+        await CleanupMessageBusAsync(messageBus);
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WhenCancelledBeforeConsumerIsReady_CompletesAsync()
+    {
+        using var messageBus = GetMessageBus();
+        Assert.NotNull(messageBus);
+
+        using var subscription = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
+        var subscribe = messageBus.SubscribeAsync<SimpleMessageA>(_ => { }, subscription.Token);
+        await subscription.CancelAsync();
+
+        await subscribe.WaitAsync(TimeSpan.FromSeconds(10), TestCancellationToken);
+
+        await CleanupMessageBusAsync(messageBus);
     }
 
     [Fact]
@@ -324,5 +377,27 @@ public class KafkaMessageBusTests : KafkaMessageBusTestBase
         Assert.Empty(errorEntries);
 
         await CleanupMessageBusAsync(messageBus);
+    }
+
+    private async Task WaitForEmptyConsumerGroupAsync(IAdminClient admin)
+    {
+        var timeout = Stopwatch.StartNew();
+        ConsumerGroupState state;
+        do
+        {
+            state = await GetConsumerGroupStateAsync(admin);
+            if (state == ConsumerGroupState.Empty)
+                return;
+
+            await Task.Delay(50, TestCancellationToken);
+        } while (timeout.Elapsed < TimeSpan.FromSeconds(5));
+
+        Assert.Equal(ConsumerGroupState.Empty, state);
+    }
+
+    private async Task<ConsumerGroupState> GetConsumerGroupStateAsync(IAdminClient admin)
+    {
+        var result = await admin.DescribeConsumerGroupsAsync([GroupId], new DescribeConsumerGroupsOptions { RequestTimeout = TimeSpan.FromSeconds(2) }).WaitAsync(TestCancellationToken);
+        return Assert.Single(result.ConsumerGroupDescriptions).State;
     }
 }

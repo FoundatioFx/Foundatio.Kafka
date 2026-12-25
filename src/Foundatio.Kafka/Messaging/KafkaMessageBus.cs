@@ -26,6 +26,7 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
     private readonly AsyncLock _lock = new();
     private readonly AsyncManualResetEvent _consumerReady = new();
     private readonly AsyncAutoResetEvent _subscriptionRequested = new();
+    private int _pendingSubscriptions;
     private volatile bool _topicCreated;
 
     public KafkaMessageBus(KafkaMessageBusOptions options) : base(options)
@@ -94,11 +95,8 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
         _logger.LogTrace("Published message to: {TopicPartitionOffset} (Status={Status})", deliveryResult.TopicPartitionOffset, deliveryResult.Status);
     }
 
-    private async Task<bool> OnMessageAsync(IConsumer<string, byte[]> consumer, ConsumeResult<string, byte[]> consumeResult)
+    private async Task OnMessageAsync(IConsumer<string, byte[]> consumer, ConsumeResult<string, byte[]> consumeResult)
     {
-        if (_subscribers.IsEmpty)
-            return false;
-
         using var _ = _logger.BeginScope(s => s
             .Property("TopicPartitionOffset", consumeResult.TopicPartitionOffset)
             .Property("GroupId", _consumerConfig.GroupId));
@@ -119,7 +117,7 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
             if (String.IsNullOrEmpty(messageType))
             {
                 _logger.LogWarning("Unable to resolve message type for message at {TopicPartitionOffset}, skipping", consumeResult.TopicPartitionOffset);
-                return true;
+                return;
             }
 
             var message = ConvertToMessage(messageType, consumeResult.Message);
@@ -149,8 +147,6 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
             if (shouldAcknowledge && !IsDisposed)
                 AcknowledgeMessage(consumer, consumeResult);
         }
-
-        return true;
     }
 
     private void AcknowledgeMessage(IConsumer<string, byte[]> consumer, ConsumeResult<string, byte[]> consumeResult)
@@ -189,13 +185,18 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
         _logger.LogTrace("EnsureTopicSubscriptionAsync Topic={Topic}", _options.Topic);
 
         await EnsureTopicCreatedAsync().AnyContext();
-        // Base class passes DisposedCancellationToken (not caller's token) per SubscribeAsync design
-        var ready = _consumerReady.WaitAsync(cancellationToken);
-        if (!ready.IsCompleted)
+        Interlocked.Increment(ref _pendingSubscriptions);
+        try
+        {
             _subscriptionRequested.Set();
-
-        EnsureListening();
-        await ready.AnyContext();
+            EnsureListening();
+            // Base class passes DisposedCancellationToken (not caller's token) per SubscribeAsync design
+            await _consumerReady.WaitAsync(cancellationToken).AnyContext();
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _pendingSubscriptions);
+        }
     }
 
     protected virtual IMessage ConvertToMessage(string messageType, Message<string, byte[]> message)
@@ -245,13 +246,11 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
 
             _listeningTask = Task.Run(async () =>
             {
-                bool waitForSubscriber = false;
                 while (!DisposedCancellationToken.IsCancellationRequested)
                 {
-                    if (_subscriptionRequested.IsSet || (waitForSubscriber && _subscribers.IsEmpty))
+                    while (_subscribers.IsEmpty && Volatile.Read(ref _pendingSubscriptions) == 0)
                         await _subscriptionRequested.WaitAsync(DisposedCancellationToken).AnyContext();
 
-                    waitForSubscriber = false;
                     using var consumer = new ConsumerBuilder<string, byte[]>(_consumerConfig)
                         .SetLogHandler(LogHandler)
                         .SetStatisticsHandler(LogStatisticsHandler)
@@ -277,13 +276,15 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
                                 continue;
                             }
 
-                            if (!await OnMessageAsync(consumer, consumeResult).AnyContext())
+                            if (_subscribers.IsEmpty)
                             {
                                 // Consume advances the local position even without committing. Leave the group so the next subscription reads the uncommitted record.
+                                _logger.LogDebug("No subscribers for {Topic} GroupId={GroupId}, leaving the consumer group until the next subscription", _options.Topic, _consumerConfig.GroupId);
                                 _consumerReady.Reset();
-                                waitForSubscriber = true;
                                 break;
                             }
+
+                            await OnMessageAsync(consumer, consumeResult).AnyContext();
                         }
                     }
                     catch (OperationCanceledException)
@@ -323,6 +324,8 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
                         {
                             _logger.LogTrace(ex, "Error cleaning up consumer for {Topic} GroupId={GroupId}: {Message}", _options.Topic, _consumerConfig.GroupId, ex.Message);
                         }
+
+                        _consumerReady.Reset();
                     }
                 }
             }, DisposedCancellationToken);
