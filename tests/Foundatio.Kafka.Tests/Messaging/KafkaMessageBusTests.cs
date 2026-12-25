@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Confluent.Kafka;
 using Foundatio.AsyncEx;
 using Foundatio.Messaging;
 using Foundatio.Tests.Extensions;
@@ -403,5 +404,115 @@ public class KafkaMessageBusTests : KafkaMessageBusTestBase
     public override Task SubscribeAsync_WithLinkOnlyMode_StartsNewTraceWithLinkAsync()
     {
         return base.SubscribeAsync_WithLinkOnlyMode_StartsNewTraceWithLinkAsync();
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WithDuplicateMessageTypeHeaders_UsesFirstExactHeaderAsync()
+    {
+        using var messageBus = GetMessageBus();
+        Assert.NotNull(messageBus);
+
+        try
+        {
+            var handledA = new TaskCompletionSource<SimpleMessageA>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var handledB = new TaskCompletionSource<SimpleMessageB>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await messageBus.SubscribeAsync<SimpleMessageA>(msg => handledA.TrySetResult(msg), TestCancellationToken);
+            await messageBus.SubscribeAsync<SimpleMessageB>(msg => handledB.TrySetResult(msg), TestCancellationToken);
+
+            await ProduceAsync(new SimpleMessageA { Data = "Hello" },
+                new Header("messagetype", Utf8(GetMessageTypeName<SimpleMessageB>())),
+                new Header("MessageType", Utf8(GetMessageTypeName<SimpleMessageA>())),
+                new Header("MessageType", Utf8(GetMessageTypeName<SimpleMessageB>())));
+
+            var completed = await Task.WhenAny(handledA.Task, handledB.Task).WaitAsync(TimeSpan.FromSeconds(15), TestCancellationToken);
+            Assert.Same(handledA.Task, completed);
+            Assert.Equal("Hello", (await handledA.Task).Data);
+        }
+        finally
+        {
+            await CleanupMessageBusAsync(messageBus);
+        }
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WithDuplicateCorrelationIdAndUniqueIdHeaders_UsesLastExactHeaderAsync()
+    {
+        var message = await ProduceAndReceiveAsync(
+            new Header("MessageType", Utf8(GetMessageTypeName<SimpleMessageA>())),
+            new Header("CorrelationId", Utf8("first-correlation")),
+            new Header("CorrelationId", Utf8("last-correlation")),
+            new Header("correlationid", Utf8("variant-correlation")),
+            new Header("UniqueId", Utf8("first-unique")),
+            new Header("UniqueId", Utf8("last-unique")),
+            new Header("uniqueid", Utf8("variant-unique")));
+
+        Assert.Equal("last-correlation", message.CorrelationId);
+        Assert.Equal("last-unique", message.UniqueId);
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WithCaseVariantHeaders_SetsMessageFieldsAsync()
+    {
+        var message = await ProduceAndReceiveAsync(
+            new Header("messagetype", Utf8(GetMessageTypeName<SimpleMessageA>())),
+            new Header("MESSAGETYPE", Utf8(GetMessageTypeName<SimpleMessageB>())),
+            new Header("correlationid", Utf8("first-correlation")),
+            new Header("correlationId", Utf8("last-correlation")),
+            new Header("uniqueid", Utf8("first-unique")),
+            new Header("uniqueId", Utf8("last-unique")));
+
+        Assert.Equal("last-correlation", message.CorrelationId);
+        Assert.Equal("last-unique", message.UniqueId);
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WithCaseVariantHeaders_KeepsPropertiesAsync()
+    {
+        var message = await ProduceAndReceiveAsync(
+            new Header("MessageType", Utf8(GetMessageTypeName<SimpleMessageA>())),
+            new Header("CorrelationId", Utf8("exact-correlation")),
+            new Header("contentType", Utf8("text/plain")),
+            new Header("correlationId", Utf8("variant-correlation")));
+
+        Assert.Equal("exact-correlation", message.CorrelationId);
+        Assert.Equal("text/plain", message.Properties["contentType"]);
+        Assert.Equal("variant-correlation", message.Properties["correlationId"]);
+        Assert.False(message.Properties.ContainsKey("MessageType"));
+        Assert.False(message.Properties.ContainsKey("CorrelationId"));
+    }
+
+    [Fact]
+    public async Task SubscribeAsync_WithNullHeaderValue_SkipsHeaderAsync()
+    {
+        var message = await ProduceAndReceiveAsync(
+            new Header("MessageType", Utf8(GetMessageTypeName<SimpleMessageA>())),
+            new Header("CorrelationId", null),
+            new Header("empty", null),
+            new Header("custom", Utf8("first")),
+            new Header("custom", Utf8("last")));
+
+        Assert.Null(message.CorrelationId);
+        Assert.False(message.Properties.ContainsKey("empty"));
+        Assert.Equal("last", message.Properties["custom"]);
+    }
+
+    private async Task<IMessage<SimpleMessageA>> ProduceAndReceiveAsync(params Header[] headers)
+    {
+        using var messageBus = GetMessageBus();
+        Assert.NotNull(messageBus);
+
+        try
+        {
+            var handled = new TaskCompletionSource<IMessage<SimpleMessageA>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await messageBus.SubscribeAsync<IMessage<SimpleMessageA>>(msg => handled.TrySetResult(msg), TestCancellationToken);
+
+            await ProduceAsync(new SimpleMessageA { Data = "Hello" }, headers);
+
+            return await handled.Task.WaitAsync(TimeSpan.FromSeconds(15), TestCancellationToken);
+        }
+        finally
+        {
+            await CleanupMessageBusAsync(messageBus);
+        }
     }
 }

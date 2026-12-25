@@ -1,6 +1,9 @@
 using System;
+using System.Text;
 using System.Threading.Tasks;
+using Confluent.Kafka;
 using Foundatio.Messaging;
+using Foundatio.Serializer;
 using Foundatio.Tests.Messaging;
 using Xunit;
 
@@ -50,6 +53,25 @@ public class KafkaMessageBusTestBase : MessageBusTestBase
 
         await base.CleanupMessageBusAsync(messageBus);
     }
+
+    protected async Task ProduceAsync(object body, params Header[] headers)
+    {
+        var messageHeaders = new Headers();
+        foreach (var header in headers)
+            messageHeaders.Add(header);
+
+        using var producer = new ProducerBuilder<string, byte[]>(new ProducerConfig { BootstrapServers = "127.0.0.1:9092" }).Build();
+        await producer.ProduceAsync(Topic, new Message<string, byte[]>
+        {
+            Key = null!,
+            Value = DefaultSerializer.Instance.SerializeToBytes(body),
+            Headers = messageHeaders
+        }, TestCancellationToken);
+    }
+
+    protected static string GetMessageTypeName<T>() => $"{typeof(T).FullName}, {typeof(T).Assembly.GetName().Name}";
+
+    protected static byte[] Utf8(string value) => Encoding.UTF8.GetBytes(value);
 
     public bool EnableTopicDeletion { get; set; }
 }
