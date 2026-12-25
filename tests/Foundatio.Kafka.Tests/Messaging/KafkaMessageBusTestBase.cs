@@ -19,6 +19,8 @@ public class KafkaMessageBusTestBase : MessageBusTestBase
         EnableTopicDeletion = true;
     }
 
+    protected override string ExpectedMessagingSystem => "kafka";
+
     protected override IMessageBus? GetMessageBus(Func<SharedMessageBusOptions, SharedMessageBusOptions>? config = null)
     {
         return new KafkaMessageBus(o =>
