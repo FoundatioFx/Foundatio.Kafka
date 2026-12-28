@@ -248,7 +248,7 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
             {
                 while (!DisposedCancellationToken.IsCancellationRequested)
                 {
-                    while (_subscribers.IsEmpty && Volatile.Read(ref _pendingSubscriptions) == 0)
+                    while (_subscribers.IsEmpty && Volatile.Read(ref _pendingSubscriptions) is 0)
                         await _subscriptionRequested.WaitAsync(DisposedCancellationToken).AnyContext();
 
                     using var consumer = new ConsumerBuilder<string, byte[]>(_consumerConfig)

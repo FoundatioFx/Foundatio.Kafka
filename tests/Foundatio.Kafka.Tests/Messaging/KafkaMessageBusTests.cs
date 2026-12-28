@@ -275,6 +275,7 @@ public class KafkaMessageBusTests : KafkaMessageBusTestBase
     [Fact]
     public async Task SubscribeAsync_WithSecondSubscriberDuringResume_LeavesGroupOncePerIdlePeriodAsync()
     {
+        // Arrange
         Log.SetLogLevel<KafkaMessageBus>(LogLevel.Debug);
         using var messageBus = GetMessageBus();
         Assert.NotNull(messageBus);
@@ -294,6 +295,7 @@ public class KafkaMessageBusTests : KafkaMessageBusTestBase
         await messageBus.PublishAsync(new SimpleMessageA { Data = "Audit message 2" }, cancellationToken: TestCancellationToken);
         await WaitForEmptyConsumerGroupAsync(admin);
 
+        // Act
         using var resumedSubscriptions = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
         var received = new ConcurrentQueue<string?>();
         var countdownEvent = new AsyncCountdownEvent(2);
@@ -310,12 +312,16 @@ public class KafkaMessageBusTests : KafkaMessageBusTestBase
         }, resumedSubscriptions.Token);
         await resumingSubscriber;
         await countdownEvent.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal(new[] { "Audit message 2", "Audit message 2" }, received.ToArray());
-        await resumedSubscriptions.CancelAsync();
 
+        // Assert
+        Assert.Equal(new[] { "Audit message 2", "Audit message 2" }, received.ToArray());
+
+        // Act
+        await resumedSubscriptions.CancelAsync();
         await messageBus.PublishAsync(new SimpleMessageA { Data = "Audit message 3" }, cancellationToken: TestCancellationToken);
         await WaitForEmptyConsumerGroupAsync(admin);
 
+        // Assert
         for (int poll = 0; poll < 20; poll++)
         {
             await Task.Delay(50, TestCancellationToken);
@@ -330,13 +336,16 @@ public class KafkaMessageBusTests : KafkaMessageBusTestBase
     [Fact]
     public async Task SubscribeAsync_WhenCancelledBeforeConsumerIsReady_CompletesAsync()
     {
+        // Arrange
         using var messageBus = GetMessageBus();
         Assert.NotNull(messageBus);
 
+        // Act
         using var subscription = CancellationTokenSource.CreateLinkedTokenSource(TestCancellationToken);
         var subscribe = messageBus.SubscribeAsync<SimpleMessageA>(_ => { }, subscription.Token);
         await subscription.CancelAsync();
 
+        // Assert
         await subscribe.WaitAsync(TimeSpan.FromSeconds(10), TestCancellationToken);
 
         await CleanupMessageBusAsync(messageBus);
@@ -386,7 +395,7 @@ public class KafkaMessageBusTests : KafkaMessageBusTestBase
         do
         {
             state = await GetConsumerGroupStateAsync(admin);
-            if (state == ConsumerGroupState.Empty)
+            if (state is ConsumerGroupState.Empty)
                 return;
 
             await Task.Delay(50, TestCancellationToken);
