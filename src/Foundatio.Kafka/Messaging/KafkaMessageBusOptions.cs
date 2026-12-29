@@ -50,6 +50,13 @@ public class KafkaMessageBusOptions : SharedMessageBusOptions
     public Func<ConsumeResult<string, byte[]>, string?>? ResolveMessageType { get; set; }
 
     /// <summary>
+    /// Callback invoked when a SASL/OAUTHBEARER token refresh is requested by the client.
+    /// The callback should call <see cref="ClientExtensions.OAuthBearerSetToken"/> or
+    /// <see cref="ClientExtensions.OAuthBearerSetTokenFailure"/> to report the result.
+    /// </summary>
+    public Action<IClient, string>? OAuthBearerTokenRefreshHandler { get; set; }
+
+    /// <summary>
     /// <inheritdoc cref="ClientConfig.Acks"/>
     /// </summary>
     public Acks? Acks { get; set; }
@@ -777,6 +784,15 @@ public class KafkaMessageBusOptionsBuilder : SharedMessageBusOptionsBuilder<Kafk
     public KafkaMessageBusOptionsBuilder ResolveMessageType(Func<ConsumeResult<string, byte[]>, string?> resolveMessageType)
     {
         Target.ResolveMessageType = resolveMessageType ?? throw new ArgumentNullException(nameof(resolveMessageType));
+        return this;
+    }
+
+    /// <summary>
+    /// <inheritdoc cref="KafkaMessageBusOptions.OAuthBearerTokenRefreshHandler"/>
+    /// </summary>
+    public KafkaMessageBusOptionsBuilder OAuthBearerTokenRefreshHandler(Action<IClient, string> oAuthBearerTokenRefreshHandler)
+    {
+        Target.OAuthBearerTokenRefreshHandler = oAuthBearerTokenRefreshHandler ?? throw new ArgumentNullException(nameof(oAuthBearerTokenRefreshHandler));
         return this;
     }
 
