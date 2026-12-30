@@ -45,6 +45,8 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
     {
     }
 
+    protected override string MessagingSystem => "kafka";
+
     protected override async Task PublishImplAsync(string messageType, object message, MessageOptions options, CancellationToken cancellationToken)
     {
         _logger.LogTrace("PublishImplAsync([{MessageType}])", messageType);
@@ -113,9 +115,7 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
             string? messageType = _options.ResolveMessageType?.Invoke(consumeResult);
             if (String.IsNullOrEmpty(messageType))
             {
-                var messageTypeHeader = consumeResult.Message.Headers.FirstOrDefault(x => String.Equals(x.Key, KafkaHeaders.MessageType));
-                if (messageTypeHeader is not null)
-                    messageType = Encoding.UTF8.GetString(messageTypeHeader.GetValueBytes());
+                messageType = GetMessageType(consumeResult.Message.Headers);
             }
 
             if (String.IsNullOrEmpty(messageType))
@@ -202,26 +202,65 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
             ClrType = GetMappedMessageType(messageType)
         };
 
-        foreach (var header in message.Headers)
+        string? correlationIdFallback = null;
+        string? uniqueIdFallback = null;
+        var headers = message.Headers;
+        for (int index = 0; index < headers.Count; index++)
         {
+            var header = headers[index];
+            byte[]? bytes = header.GetValueBytes();
+            if (bytes is null)
+                continue;
+
             switch (header.Key)
             {
                 case KafkaHeaders.MessageType:
                 case KafkaHeaders.ContentType:
                     break;
                 case KafkaHeaders.CorrelationId:
-                    result.CorrelationId = Encoding.UTF8.GetString(header.GetValueBytes());
+                    result.CorrelationId = Encoding.UTF8.GetString(bytes);
                     break;
                 case KafkaHeaders.UniqueId:
-                    result.UniqueId = Encoding.UTF8.GetString(header.GetValueBytes());
+                    result.UniqueId = Encoding.UTF8.GetString(bytes);
                     break;
                 default:
-                    result.Properties[header.Key] = Encoding.UTF8.GetString(header.GetValueBytes());
+                    string value = Encoding.UTF8.GetString(bytes);
+                    result.Properties[header.Key] = value;
+
+                    if (String.Equals(header.Key, KafkaHeaders.CorrelationId, StringComparison.OrdinalIgnoreCase))
+                        correlationIdFallback = value;
+                    else if (String.Equals(header.Key, KafkaHeaders.UniqueId, StringComparison.OrdinalIgnoreCase))
+                        uniqueIdFallback = value;
                     break;
             }
         }
 
+        result.CorrelationId ??= correlationIdFallback;
+        result.UniqueId ??= uniqueIdFallback;
+
         return result;
+    }
+
+    private static string? GetMessageType(Headers headers)
+    {
+        string? fallback = null;
+        for (int index = 0; index < headers.Count; index++)
+        {
+            var header = headers[index];
+            if (!String.Equals(header.Key, KafkaHeaders.MessageType, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            byte[]? bytes = header.GetValueBytes();
+            if (bytes is null)
+                continue;
+
+            if (String.Equals(header.Key, KafkaHeaders.MessageType, StringComparison.Ordinal))
+                return Encoding.UTF8.GetString(bytes);
+
+            fallback ??= Encoding.UTF8.GetString(bytes);
+        }
+
+        return fallback;
     }
 
     private void EnsureListening()
