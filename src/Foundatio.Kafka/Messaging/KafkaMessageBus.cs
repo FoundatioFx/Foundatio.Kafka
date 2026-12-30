@@ -487,9 +487,19 @@ public class KafkaMessageBus : MessageBusBase<KafkaMessageBusOptions>, IKafkaMes
         _logger.LogTrace("Consumer Committed Offsets: {@Offsets}", offsets.Offsets);
     }
 
-    private void LogOAuthBearerTokenRefreshHandler(IClient client, string token)
+    private void LogOAuthBearerTokenRefreshHandler(IClient client, string config)
     {
         _logger.LogTrace("Client OAuth Bearer Token refresh requested");
+
+        try
+        {
+            _options.OAuthBearerTokenRefreshHandler?.Invoke(client, config);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error refreshing OAuth Bearer Token: {Message}", ex.Message);
+            client.OAuthBearerSetTokenFailure(ex.Message);
+        }
     }
 
     private void LogErrorHandler(IClient client, Error error)
